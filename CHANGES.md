@@ -69,17 +69,35 @@ The following changes were not in any previous stable release:
 
 <!-- Include any especially major or disruptive changes here -->
 
+Introduces the 2027 stable style (#5790), stabilizing the following changes:
+
+The following changes were not in any previous stable release:
+
+- Bump build dependency `wcwidth` to `0.9.6` with improved string length data, including
+  Unicode 18 support (#5737)
+
 ### Stable style
 
 <!-- Changes that affect Black's stable style -->
+
+- Don't add trailing whitespace when standardizing a type comment with no value, such as
+  `#type:` (#5911)
 
 ### Preview style
 
 <!-- Changes that affect Black's preview style -->
 
+- Don't wrap long dictionary values in parentheses if it introduces another level of
+  splitting (#5817)
+
 ### Configuration
 
 <!-- Changes to how Black can be configured -->
+
+- BREAKING CHANGE: Strictly follow PEP 440 for target version inference from
+  `requires-python`, affecting specifiers such as `>3.7`, `~=3.3.0`, and `!=3.3` (#5269)
+- Remove preview features from the `--enable-unstable-feature` help text and JSON
+  schema, while still silently allowing them as no-ops on the CLI (#5790)
 
 ### Packaging
 
@@ -104,6 +122,9 @@ The following changes were not in any previous stable release:
 
 <!-- Changes to Blackd -->
 
+- BREAKING CHANGE: `BlackDClient` now defaults to `http://localhost:45484`, the default
+  port of the `blackd` server itself, instead of `http://localhost:9090` which `blackd`
+  only listens on when it is passed `--bind-port 9090` (#5576)
 - Preserve CRLF line endings in `blackd-format --diff` output on Windows (#5814)
 
 ### Integrations
