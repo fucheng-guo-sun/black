@@ -22,7 +22,7 @@ from contextlib import contextmanager, redirect_stderr
 from dataclasses import fields, replace
 from importlib.metadata import version as imp_version
 from io import BytesIO
-from pathlib import Path, WindowsPath
+from pathlib import Path
 from platform import system
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any, TypeVar
@@ -306,6 +306,25 @@ def test_invalid_input_error_line_number_with_leading_blank_lines(
         "ParseError: bad input\n"
         in result.stderr
     )
+
+
+@pytest.mark.parametrize("stdin", [False, True])
+def test_invalid_input_line_number_with_skipped_header(
+    tmp_path: Path, stdin: bool
+) -> None:
+    code = "ignored header\nx = 1\ny = )\n"
+    source = tmp_path / "invalid.py"
+    source.write_text(code, encoding="utf8")
+    path = "-" if stdin else str(source)
+
+    result = BlackRunner().invoke(
+        black.main,
+        ["--config", str(THIS_DIR / "empty.toml"), "-x", path],
+        input=code if stdin else None,
+    )
+
+    assert result.exit_code == 123
+    assert f"cannot parse: {path}:3:4\n    y = )" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -645,6 +664,28 @@ class BlackTestCase(BlackBaseTestCase):
             actual = output.getvalue()
             self.assertIn(" Header will be skipped\r\n-i = [1,2,3]\r\n", actual)
             self.assertNotIn("\r\r\n", actual)
+
+    def test_skip_source_first_line_via_code(self) -> None:
+        header = "This is not valid Python syntax"
+        for nl in ["\n", "\r\n"]:
+            code = nl.join([header, "i = [1,2,3]", ""])
+            args = ["--code", code, "-x", f"--config={EMPTY_CONFIG}"]
+            result = BlackRunner().invoke(black.main, args)
+            self.assertEqual(result.exit_code, 0)
+            self.assertEqual(
+                result.stdout_bytes, nl.join([header, "i = [1, 2, 3]", ""]).encode()
+            )
+
+            result = BlackRunner().invoke(black.main, [*args, "--diff"])
+            self.assertEqual(result.exit_code, 0)
+            self.assertIn(f" {header}\n-i = [1,2,3]\n+i = [1, 2, 3]", result.stdout)
+
+    def test_skip_source_first_line_via_code_parse_error(self) -> None:
+        code = "#!/usr/bin/env python\nx = (\n"
+        args = ["--code", code, "-x", f"--config={EMPTY_CONFIG}"]
+        result = BlackRunner().invoke(black.main, args)
+        self.assertEqual(result.exit_code, 123)
+        self.assertIn("error: cannot parse: <string>:2:5", result.stderr)
 
     def test_skip_source_first_line_via_stdin(self) -> None:
         for nl in ["\n", "\r\n"]:
@@ -1111,6 +1152,13 @@ class BlackTestCase(BlackBaseTestCase):
             output = str(report)
         self.assertEqual(output, unstyle(output))
 
+    def test_report_ignores_empty_no_color(self) -> None:
+        report = Report()
+        report.done(Path("f1"), black.Changed.YES)
+        with patch.dict(os.environ, {"NO_COLOR": ""}):
+            output = str(report)
+        self.assertIn("\033[", output)
+
     def test_lib2to3_parse(self) -> None:
         with self.assertRaises(black.InvalidInput) as exc_info:
             black.lib2to3_parse("invalid syntax")
@@ -1134,6 +1182,37 @@ class BlackTestCase(BlackBaseTestCase):
         py3_only = "exec(x, end=y)"
         black.lib2to3_parse(py3_only)
         black.lib2to3_parse(py3_only, {TargetVersion.PY36})
+
+    def test_pgen2_precompiled_push_chains(self) -> None:
+        from black.parsing import get_grammars
+        from blib2to3.pgen2 import parse as pgen2_parse
+
+        grammars = get_grammars(set())
+        for gr in grammars:
+            compiled = pgen2_parse._compile_grammar(gr)
+            for states in compiled.values():
+                for trans, _, _ in states:
+                    for action in trans.values():
+                        if isinstance(action, tuple):
+                            _, prefix_entries, last_step = action
+                            for st_dfa, st_state, _, st_child in prefix_entries:
+                                self.assertFalse(st_dfa[st_state][2])
+                                self.assertIsNone(st_child)
+                            if last_step is not None:
+                                last_dfa, last_state, _ = last_step
+                                self.assertFalse(last_dfa[last_state][2])
+
+        # Deeply nested expressions, empty input, and soft-keyword backtracking
+        samples = [
+            "",
+            "1 + 2 + ((((((11 * 12 * 13 + 14 * 15))))))\n",
+            "match = 1\nmatch x:\n    case 1:\n        type T = int\n",
+            "type = 1\ncase = 2\n",
+        ]
+        for sample in samples:
+            node = black.lib2to3_parse(sample)
+            expected = sample if sample.endswith("\n") else sample + "\n"
+            self.assertEqual(str(node), expected)
 
     def test_get_features_used_decorator(self) -> None:
         # Test the feature detection of new decorator syntax
@@ -1806,6 +1885,26 @@ class BlackTestCase(BlackBaseTestCase):
                 # The file itself is left untouched.
                 self.assertEqual(test_file.read_bytes(), f"x = ( 1 ){nl}".encode())
 
+    def test_diff_keeps_bom_in_first_line(self) -> None:
+        # A BOM before the "---" header would make `patch` and `git apply` fail.
+        source = b"\xef\xbb\xbfx=1\n"
+        with TemporaryDirectory() as workspace:
+            test_file = Path(workspace) / "test.py"
+            test_file.write_bytes(source)
+            for src in (str(test_file), "-"):
+                with self.subTest(src=src):
+                    result = BlackRunner().invoke(
+                        black.main,
+                        [src, "--diff", f"--config={EMPTY_CONFIG}"],
+                        input=BytesIO(source),
+                    )
+                    self.assertEqual(result.exit_code, 0)
+                    self.assertTrue(result.stdout_bytes.startswith(b"--- "))
+                    self.assertIn(
+                        b"\n-\xef\xbb\xbfx=1\n+\xef\xbb\xbfx = 1\n",
+                        result.stdout_bytes,
+                    )
+
     def test_cli_unstable(self) -> None:
         self.invokeBlack(["--unstable", "-c", "0"], exit_code=0)
         self.invokeBlack(["--preview", "-c", "0"], exit_code=0)
@@ -1990,6 +2089,16 @@ class BlackTestCase(BlackBaseTestCase):
         self.assertEqual(config["python_cell_magics"], ["custom1", "custom2"])
         self.assertEqual(config["exclude"], r"\.pyi?$")
         self.assertEqual(config["include"], r"\.py?$")
+
+    def test_parse_pyproject_toml_reads_edited_file(self) -> None:
+        with TemporaryDirectory() as workspace:
+            config_file = Path(workspace) / "pyproject.toml"
+            for line_length in (100, 50):
+                config_file.write_text(
+                    f"[tool.black]\nline-length = {line_length}\n", encoding="utf-8"
+                )
+                config = black.parse_pyproject_toml(str(config_file))
+                self.assertEqual(config["line_length"], line_length)
 
     def test_cli_rejects_invalid_config_types(self) -> None:
         values = ('["--line-length", "88"]', '"line-length = 88"', "88", "false")
@@ -2400,6 +2509,92 @@ class BlackTestCase(BlackBaseTestCase):
             )
 
     @pytest.mark.incompatible_with_mypyc
+    def test_find_project_root_resolve_permission_error(self) -> None:
+        # `Path.resolve()` raises PermissionError for readable files on
+        # Windows network drives (#2048); project-root discovery must fall
+        # back to lexical absolute paths instead of crashing.
+        real_resolve = Path.resolve
+
+        def flaky_resolve(self: Path, strict: bool = False) -> Path:
+            if "network-drive" in str(self):
+                raise PermissionError(5, "Access is denied", str(self))
+            return real_resolve(self, strict=strict)
+
+        with TemporaryDirectory() as workspace:
+            net = Path(workspace) / "network-drive"
+            net.mkdir()
+            (net / "pyproject.toml").write_text("[tool.black]\n", encoding="utf-8")
+            target = net / "mod.py"
+            target.write_text("x = 1\n", encoding="utf-8")
+
+            with patch.object(Path, "resolve", flaky_resolve):
+                black.files._cached_resolve.cache_clear()
+                black.files._find_project_root_cached.cache_clear()
+                try:
+                    self.assertEqual(
+                        black.find_project_root((str(target),)),
+                        (Path(os.path.abspath(net)), "pyproject.toml"),
+                    )
+                finally:
+                    black.files._cached_resolve.cache_clear()
+                    black.files._find_project_root_cached.cache_clear()
+
+    @pytest.mark.incompatible_with_mypyc
+    def test_get_sources_resolve_permission_error(self) -> None:
+        # Sources on a drive where `Path.resolve()` raises PermissionError
+        # are still collected, while symlinks (whose targets cannot be
+        # verified without resolving) stay excluded.
+        real_resolve = Path.resolve
+
+        def flaky_resolve(self: Path, strict: bool = False) -> Path:
+            if "network-drive" in str(self):
+                raise PermissionError(5, "Access is denied", str(self))
+            return real_resolve(self, strict=strict)
+
+        with TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            net = root / "network-drive"
+            pkg = net / "pkg"
+            pkg.mkdir(parents=True)
+            (net / "pyproject.toml").write_text("[tool.black]\n", encoding="utf-8")
+            (pkg / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (pkg / "b.py").write_text("y = 2\n", encoding="utf-8")
+            outside = root / "outside.py"
+            outside.write_text("z = 3\n", encoding="utf-8")
+            symlink_or_skip(pkg / "link.py", outside)
+
+            with patch.object(Path, "resolve", flaky_resolve):
+                black.files._cached_resolve.cache_clear()
+                black.files._find_project_root_cached.cache_clear()
+                black.files.get_gitignore.cache_clear()
+                try:
+                    proj_root, _method = black.find_project_root((str(net),))
+                    sources = black.get_sources(
+                        root=proj_root,
+                        src=(str(net),),
+                        quiet=True,
+                        verbose=False,
+                        include=re.compile(r"\.pyi?$"),
+                        exclude=None,
+                        extend_exclude=None,
+                        force_exclude=None,
+                        report=black.Report(),
+                        stdin_filename=None,
+                    )
+                finally:
+                    black.files._cached_resolve.cache_clear()
+                    black.files._find_project_root_cached.cache_clear()
+                    black.files.get_gitignore.cache_clear()
+
+            self.assertEqual(
+                sources,
+                {
+                    Path(os.path.abspath(pkg / "a.py")),
+                    Path(os.path.abspath(pkg / "b.py")),
+                },
+            )
+
+    @pytest.mark.incompatible_with_mypyc
     def test_is_filesystem_root_error_handling(self) -> None:
         with patch.object(Path, "resolve", side_effect=OSError("permission denied")):
             self.assertFalse(black.files.is_filesystem_root(Path("/")))
@@ -2549,6 +2744,31 @@ class BlackTestCase(BlackBaseTestCase):
             self.assertEqual(
                 black.files.find_user_pyproject_toml(), fallback_user_config.resolve()
             )
+
+    def test_find_user_pyproject_toml_xdg_fallback_when_empty(self) -> None:
+        self.addCleanup(black.files.find_user_pyproject_toml.cache_clear)
+        self.addCleanup(black.files._cached_resolve.cache_clear)
+        fallback_user_config = (Path("~/.config").expanduser() / "black").resolve()
+
+        with patch("black.files.sys.platform", "linux"):
+            with patch.dict("os.environ", {"XDG_CONFIG_HOME": ""}):
+                black.files.find_user_pyproject_toml.cache_clear()
+                self.assertEqual(
+                    black.files.find_user_pyproject_toml(), fallback_user_config
+                )
+
+            with patch.dict("os.environ"):
+                os.environ.pop("XDG_CONFIG_HOME", None)
+                black.files.find_user_pyproject_toml.cache_clear()
+                self.assertEqual(
+                    black.files.find_user_pyproject_toml(), fallback_user_config
+                )
+
+            with TemporaryDirectory() as workspace:
+                expected = (Path(workspace) / "black").resolve()
+                with patch.dict("os.environ", {"XDG_CONFIG_HOME": workspace}):
+                    black.files.find_user_pyproject_toml.cache_clear()
+                    self.assertEqual(black.files.find_user_pyproject_toml(), expected)
 
     def test_find_user_pyproject_toml_windows(self) -> None:
         if system() != "Windows":
@@ -3131,6 +3351,65 @@ class BlackTestCase(BlackBaseTestCase):
             )
             assert formatted == expected, f"{line_break!r}: {formatted!r}"
 
+    def test_single_line_docstring_non_newline_line_break_near_limit(self) -> None:
+        # Closing-quote length measurement must split on the same line breaks as
+        # lines_with_leading_tabs_expanded(); otherwise single-line docstrings
+        # wrap closing quotes onto a new line (oscillating on module docstrings
+        # and changing function docstring values), and multiline docstrings
+        # undercount their last line.
+        non_newline_breaks = (
+            "\x0b",
+            "\x0c",
+            "\x1c",
+            "\x1d",
+            "\x1e",
+            "\x85",
+            "\u2028",
+            "\u2029",
+        )
+        for line_break in non_newline_breaks:
+            # Module docstring normalized from ''' to """: used to oscillate
+            # between passes and fail assert_stable(). The same happened when a
+            # double-quoted module docstring preceded a formatted statement.
+            for mod_src, mod_expected in (
+                (
+                    f"'''{'a' * 10}{line_break}{'b' * 90}'''\n",
+                    f'"""{"a" * 10}{line_break}{"b" * 90}"""\n',
+                ),
+                (
+                    f'"""{"a" * 10}{line_break}{"b" * 90}"""\nx=1\n',
+                    f'"""{"a" * 10}{line_break}{"b" * 90}"""\n\nx = 1\n',
+                ),
+            ):
+                assert (
+                    black.format_file_contents(mod_src, fast=False, mode=DEFAULT_MODE)
+                    == mod_expected
+                )
+
+            # Function docstring: closing quotes stay on the same line (#3320)
+            # and the docstring value must not change.
+            func_src = f'def f():\n    """{"a" * 10}{line_break}{"b" * 90}"""\n'
+            with self.assertRaises(black.NothingChanged):
+                black.format_file_contents(func_src, fast=False, mode=DEFAULT_MODE)
+            assert docstring_value(
+                black.format_str(func_src, mode=DEFAULT_MODE)
+            ) == docstring_value(func_src)
+
+            # Multiline docstring whose last line exceeds line_length across a
+            # non-newline separator: closing quotes must still wrap.
+            multi_src = (
+                'def f():\n    """\n    first\n'
+                f'    {"a" * 80}{line_break}{"b" * 10}"""\n'
+            )
+            multi_expected = (
+                'def f():\n    """\n    first\n'
+                f'    {"a" * 80}{line_break}{"b" * 10}\n    """\n'
+            )
+            assert (
+                black.format_file_contents(multi_src, fast=False, mode=DEFAULT_MODE)
+                == multi_expected
+            )
+
     def test_docstring_still_splits_on_real_line_breaks(self) -> None:
         # The counterpart to the test above: CR and CRLF *are* line breaks for
         # the Python parser, so they must keep being treated as line endings.
@@ -3307,6 +3586,44 @@ class BlackTestCase(BlackBaseTestCase):
             expected,
         )
 
+    def test_fmt_off_comment_only_with_non_newline_line_break(self) -> None:
+        # Comment-only fmt: off/on blocks must split on the same line breaks as
+        # list_comments(), not str.splitlines(); otherwise non-newline separators
+        # split the directive line and misclassify the block.
+        for line_break in (
+            "\x0b",
+            "\x0c",
+            "\x1c",
+            "\x1d",
+            "\x1e",
+            "\x85",
+            "\u2028",
+            "\u2029",
+        ):
+            for nl in ("\n", "\r\n", "\r"):
+                for tmpl in (
+                    (
+                        "def f():{nl}    # fmt: off{nl}"
+                        "    # fmt: on{sep}# trailing{nl}    {stmt1}{nl}    {stmt2}{nl}"
+                    ),
+                    (
+                        "def f():{nl}    # note{sep}; # fmt: off{nl}"
+                        "    # fmt: on{nl}    {stmt1}{nl}    {stmt2}{nl}"
+                    ),
+                ):
+                    source = tmpl.format(
+                        nl=nl, sep=line_break, stmt1="x=1", stmt2="y=2"
+                    )
+                    expected = tmpl.format(
+                        nl=nl, sep=line_break, stmt1="x = 1", stmt2="y = 2"
+                    )
+                    self.assertEqual(
+                        black.format_file_contents(
+                            source, fast=False, mode=DEFAULT_MODE
+                        ),
+                        expected,
+                    )
+
 
 class TestCaching:
     def test_get_cache_dir(
@@ -3327,8 +3644,12 @@ class TestCaching:
             return_value=str(workspace1),
         )
 
-        # If BLACK_CACHE_DIR is not set, use user_cache_dir
+        # If BLACK_CACHE_DIR is not set or empty, use user_cache_dir
         monkeypatch.delenv("BLACK_CACHE_DIR", raising=False)
+        with patch_user_cache_dir:
+            assert get_cache_dir().parent == workspace1
+
+        monkeypatch.setenv("BLACK_CACHE_DIR", "")
         with patch_user_cache_dir:
             assert get_cache_dir().parent == workspace1
 
@@ -4156,37 +4477,21 @@ class TestFileCollection:
         expected = [src / "a.py", src / "c.py"]
         assert_collected_sources([src], expected)
 
-    def test_invalid_gitignore(self) -> None:
-        path = THIS_DIR / "data" / "invalid_gitignore_tests"
-        empty_config = path / "pyproject.toml"
-        result = BlackRunner().invoke(
-            black.main, ["--verbose", "--config", str(empty_config), str(path)]
-        )
-        assert result.exit_code == 1
-        assert result.stderr_bytes is not None
-
-        gitignore = path / ".gitignore"
-        assert re.search(
-            f"Could not parse {gitignore}".replace("\\", "\\\\"),
-            result.stderr_bytes.decode(),
-            re.IGNORECASE if isinstance(gitignore, WindowsPath) else 0,
-        )
-
-    def test_invalid_nested_gitignore(self) -> None:
-        path = THIS_DIR / "data" / "invalid_nested_gitignore_tests"
-        empty_config = path / "pyproject.toml"
-        result = BlackRunner().invoke(
-            black.main, ["--verbose", "--config", str(empty_config), str(path)]
-        )
-        assert result.exit_code == 1
-        assert result.stderr_bytes is not None
-
-        gitignore = path / "a" / ".gitignore"
-        assert re.search(
-            f"Could not parse {gitignore}".replace("\\", "\\\\"),
-            result.stderr_bytes.decode(),
-            re.IGNORECASE if isinstance(gitignore, WindowsPath) else 0,
-        )
+    @pytest.mark.parametrize("encoding", ["latin-1", "utf-16"])
+    @pytest.mark.parametrize("directory", ["", "nested"])
+    def test_gitignore_not_utf8(self, encoding: str, directory: str) -> None:
+        with TemporaryDirectory() as tempdir:
+            root = Path(tempdir).resolve()
+            (root / "nested").mkdir()
+            (root / "nested" / "a.py").write_text("a = 1\n", encoding="utf-8")
+            gitignore = root / directory / ".gitignore"
+            gitignore.write_bytes("# \xe9t\xe9\n".encode(encoding))
+            result = BlackRunner().invoke(
+                black.main, ["--config", str(EMPTY_CONFIG), str(root)]
+            )
+            assert result.exit_code == 1
+            assert isinstance(result.exception, SystemExit)  # not a crash
+            assert f"Could not parse {gitignore}: 'utf-" in result.stderr
 
     def test_gitignore_that_ignores_subfolders(self) -> None:
         # If gitignore with */* is in root
@@ -4623,6 +4928,58 @@ class TestFileCollection:
                     stdin_filename=stdin_filename,
                 )
 
+    @pytest.mark.parametrize("verbose", [False, True])
+    def test_show_files(self, verbose: bool) -> None:
+        # --show-files prints only the files Black would format, one per line on
+        # stdout, after the exclusion rules and .gitignore, and formats nothing.
+        with TemporaryDirectory() as tempdir:
+            tmp = Path(tempdir).resolve()
+            (tmp / ".git").mkdir()
+            (tmp / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
+            (tmp / "excluded").mkdir()
+            for name in ["b.py", "a.pyi", "ignored.py", "notes.txt", "excluded/c.py"]:
+                (tmp / name).write_text("x  =  1\n", encoding="utf-8")
+
+            args = [
+                "--config",
+                str(THIS_DIR / "empty.toml"),
+                "--show-files",
+                "--extend-exclude",
+                "/excluded/",
+                str(tmp),
+            ]
+            if verbose:
+                args.insert(0, "--verbose")
+            result = BlackRunner().invoke(black.main, args)
+
+            assert result.exit_code == 0, result.stderr
+            assert result.stdout.splitlines() == [
+                str(tmp / "a.pyi"),
+                str(tmp / "b.py"),
+            ]
+            assert (tmp / "b.py").read_text(encoding="utf-8") == "x  =  1\n"
+
+    def test_show_files_with_stdin(self) -> None:
+        # Stdin is listed as "-", or as --stdin-filename unless that is
+        # force-excluded, and the input is neither formatted nor echoed.
+        args = ["--config", str(THIS_DIR / "empty.toml"), "--show-files"]
+        for options, expected in [
+            ([], "-\n"),
+            (["--stdin-filename", "show.py"], "show.py\n"),
+            (["--stdin-filename", "show.py", "--force-exclude", r"show\.py"], ""),
+        ]:
+            result = BlackRunner().invoke(
+                black.main, [*args, *options, "-"], input=BytesIO(b"x  =  1\n")
+            )
+            assert result.exit_code == 0, result.stderr
+            assert result.stdout == expected
+
+    def test_show_files_with_code(self) -> None:
+        result = BlackRunner().invoke(black.main, ["--show-files", "-c", "x  =  1"])
+        assert result.exit_code == 1
+        assert "'--show-files' cannot be used with 'code'." in result.stderr
+        assert result.stdout == ""
+
 
 class TestDeFactoAPI:
     """Test that certain symbols that are commonly used externally keep working.
@@ -4918,3 +5275,25 @@ def test_cache_stat_error_is_a_miss(tmp_path: Path) -> None:
     with patch.object(type(cache_file), "exists", side_effect=OSError("too long")):
         cache = black.Cache.read(DEFAULT_MODE, tmp_path)
     assert cache.file_data == {}
+
+
+def test_cache_write_cleans_up_temp_file_on_oserror() -> None:
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from black.cache import Cache
+    from black.mode import Mode
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        cache_file = tmp / "cache.pickle"
+        src = tmp / "sample.py"
+        src.write_text("x = 1\n", encoding="utf-8")
+
+        cache = Cache(mode=Mode(), cache_file=cache_file, file_data={})
+        with patch("black.cache.os.replace", side_effect=OSError("replace failed")):
+            cache.write([src])
+
+        remaining = [p for p in tmp.iterdir() if p != src]
+        assert remaining == []
